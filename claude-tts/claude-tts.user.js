@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Claude 工具包
+// @name         Claude 朗读增强
 // @namespace    local.claude-toolkit
-// @version      2.1
+// @version      2.2
 // @description  claude.ai 朗读增强：① 迷你播放器，接管自带朗读和自己生成的语音（播放/暂停、进度、倍速、音量、下载，与网页按钮双向同步）② 文字转语音（边收边播）③ 音色选择（默认 / Airy），对自带朗读和文字转语音都生效
 // @match        https://claude.ai/*
 // @run-at       document-start
@@ -66,9 +66,9 @@
         actx.createMediaElementSource(audio).connect(gainNode);
         boosted = true;
         applyVolume();
-      }).catch((e) => console.warn('[Claude 工具包] 音量放大失败，保持普通播放', e));
+      }).catch((e) => console.warn('[Claude 朗读增强] 音量放大失败，保持普通播放', e));
     } catch (e) {
-      console.warn('[Claude 工具包] 音量放大失败，保持普通播放', e);
+      console.warn('[Claude 朗读增强] 音量放大失败，保持普通播放', e);
     }
   }
 
@@ -158,13 +158,13 @@
       try {
         args = applyVoice(args);
       } catch (e) {
-        console.warn('[Claude 工具包] 更换朗读音色失败，按网页原样连接', e);
+        console.warn('[Claude 朗读增强] 更换朗读音色失败，按网页原样连接', e);
       }
       const ws = Reflect.construct(target, args, newTarget);
       try {
         watchSocket(ws);
       } catch (e) {
-        console.warn('[Claude 工具包] 接管朗读失败，按网页原样播放', e);
+        console.warn('[Claude 朗读增强] 接管朗读失败，按网页原样播放', e);
       }
       return ws;
     },
