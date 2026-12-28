@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Claude 朗读增强
 // @namespace    local.claude-toolkit
-// @version      2.2
-// @description  claude.ai 朗读增强：① 迷你播放器，接管自带朗读和自己生成的语音（播放/暂停、进度、倍速、音量、下载，与网页按钮双向同步）② 文字转语音（边收边播）③ 音色选择（默认 / Airy），对自带朗读和文字转语音都生效
+// @version      2.6
+// @description  claude.ai 朗读增强：① 迷你播放器，接管自带朗读和自己生成的语音（播放/暂停、进度、倍速、音量、下载，与网页按钮双向同步）② 文字转语音（边收边播）③ 自带朗读读表格时，每个值前先报栏名
 // @match        https://claude.ai/*
 // @run-at       document-start
 // @grant        none
@@ -130,15 +130,6 @@
   // 它看到的 currentTime 和 ended 事件都由播放器的进度推算，所以网页按钮的状态和播放器一致。
   // =====================================================================
 
-  // 网页自己请求的音色（改写成 Airy 之前的），也就是「默认」；还没记录过时用 zh-CN-rouhe
-  const PAGE_VOICE_KEY = 'claude-tts-page-voice';
-  function pageVoice() {
-    try {
-      const saved = JSON.parse(localStorage.getItem(PAGE_VOICE_KEY));
-      if (saved?.voice) return saved;
-    } catch {} // 记录损坏，当作没记录过
-    return { voice: 'zh-CN-rouhe', language: 'zh-CN' };
-  }
   const realNow = Object.getOwnPropertyDescriptor(BaseAudioContext.prototype, 'currentTime').get;
   const { suspend: origSuspend, resume: origResume, close: origClose } = AudioContext.prototype;
   const { start: origStart, stop: origStop } = AudioBufferSourceNode.prototype;
@@ -155,11 +146,6 @@
 
   window.WebSocket = new Proxy(NativeWebSocket, {
     construct(target, args, newTarget) {
-      try {
-        args = applyVoice(args);
-      } catch (e) {
-        console.warn('[Claude 朗读增强] 更换朗读音色失败，按网页原样连接', e);
-      }
       const ws = Reflect.construct(target, args, newTarget);
       try {
         watchSocket(ws);
@@ -169,20 +155,6 @@
       return ws;
     },
   });
-
-  // 连接朗读之前：记下网页原本的音色；选了 Airy 就换掉请求里的音色，选默认则原样不动
-  function applyVoice(args) {
-    const url = new URL(args[0], location.href);
-    if (!url.pathname.endsWith('/text_to_speech/text_stream')) return args;
-    const voice = url.searchParams.get('voice');
-    if (voice) {
-      localStorage.setItem(PAGE_VOICE_KEY, JSON.stringify({ voice, language: url.searchParams.get('language') || '' }));
-      showDefaultVoice();
-    }
-    if (!voiceSelect.value) return args;
-    for (const [k, v] of Object.entries(AIRY)) url.searchParams.set(k, v);
-    return [url.href, ...args.slice(1)];
-  }
 
   function watchSocket(ws) {
     const url = new URL(ws.url);
@@ -197,6 +169,7 @@
     };
     const t = startTrack({ native });
     latest = native;
+    rewriteTables(ws, native.btn);
     const end = () => {
       native.received = true;
       t.end();
@@ -209,6 +182,48 @@
     });
     // 4421：网页会换后端重连，先留着播放器等新连接接手
     ws.addEventListener('close', ({ code }) => (code === 4421 ? setTimeout(end, 3000) : end()));
+  }
+
+  // 临时修复：网页读表格时只是把 | 换成空格，一行行直接念。手机端已经会报栏名，等网页端也更新后，
+  // 删掉 rewriteTables、speakTables 和 watchSocket 里的那行调用即可。
+  // 先攒着网页要发的文字，等它发 close_stream 时一起改写再发（表格可能跨好几段）
+  function rewriteTables(ws, btn) {
+    const chunks = [];
+    const send = (data) => NativeWebSocket.prototype.send.call(ws, data);
+    ws.send = (data) => {
+      if (typeof data === 'string' && data.startsWith('{"type":"text_chunk"')) {
+        chunks.push(data);
+        return;
+      }
+      if (typeof data === 'string' && data.startsWith('{"type":"close_stream"')) {
+        let out = chunks.splice(0);
+        try {
+          const text = out.map((c) => JSON.parse(c).text).join('');
+          const spoken = speakTables(text, btn);
+          if (spoken !== text) out = splitText(spoken).map((t) => JSON.stringify({ type: 'text_chunk', text: t }));
+        } catch (e) {
+          console.warn('[Claude 朗读增强] 改写表格失败，按网页原样朗读', e);
+        }
+        out.forEach(send);
+      }
+      send(data);
+    };
+  }
+
+  // 网页发出的表格：表头一行、空行、每行数据一行，行首和行尾各两个空格。
+  // 单元格内容从页面上的 <table> 取，改成“栏名: 值, 栏名: 值.”；和页面上的表格对不上时原样返回
+  function speakTables(text, btn) {
+    const block = /^.* {2}\n\n(?: {2}.*(?:\n|$))+/gm;
+    let box = btn;
+    while (box && !box.querySelector('table')) box = box.parentElement;
+    const tables = box ? [...box.querySelectorAll('table')] : [];
+    if (!tables.length || text.match(block)?.length !== tables.length) return text;
+    return text.replace(block, () => {
+      const [head, ...rows] = [...tables.shift().rows].map((r) => [...r.cells].map((c) => c.textContent.trim()));
+      return rows.map((cells) => cells
+        .map((c, i) => c && (head[i] ? head[i] + ': ' : '') + c.replace(/[。.，,；;]+$/, ''))
+        .filter(Boolean).join(', ') + '.\n').join('');
+    });
   }
 
   function claim(ctx, native) {
@@ -364,11 +379,6 @@
   // 接收: 二进制帧 = 一个裸 Opus 包（48kHz 单声道，20ms）；文本帧 = SpeechComplete / SpeechError / error
   // 播放：把 Opus 包实时封装成 WebM，经 MediaSource 交给播放器的 <audio>。
   // =====================================================================
-
-  // 官方有 5 个音色，但读中文时听起来只有两种：男声（默认的 zh-CN-rouhe、buttery、mellow）和女声（airy、glassy、rounded），所以只留默认和 Airy。
-  // language 为 zh-CN 时 airy 不生效（服务器不报错，只会悄悄用默认音色），所以固定配 en-US（中文文字也能读）
-  const AIRY = { voice: 'airy', language: 'en-US' };
-  const VOICE_KEY = 'claude-tts-voice';
 
   const CLOSE_HINTS = {
     1006: '连接异常断开',
@@ -683,8 +693,7 @@
   }
 
   // text → 播放器。onStatus 用来显示进度
-  async function speak(text, voiceName, signal, abort, onStatus) {
-    const { voice, language } = voiceName ? AIRY : pageVoice();
+  async function speak(text, signal, abort, onStatus) {
     const t = startTrack({ onReplaced: abort });
     onStatus('连接中…');
     const onPacket = (p) => {
@@ -692,8 +701,7 @@
       onStatus(`生成中… ${(t.samples / 48000).toFixed(1)} 秒`);
     };
 
-    const params = new URLSearchParams({ output_format: 'opus_48000_32', voice, tts_speed: '1.00', client_platform: 'web_claude_ai' });
-    if (language) params.set('language', language);
+    const params = new URLSearchParams({ output_format: 'opus_48000_32', voice: 'zh-CN-rouhe', language: 'zh-CN', tts_speed: '1.00', client_platform: 'web_claude_ai' });
     const org = getOrgUuid();
     if (org) {
       params.set('organization_uuid', org);
@@ -714,48 +722,122 @@
   }
 
   // =====================================================================
-  // 四、界面：右侧边缘中上部（避开输入框和顶栏的按钮）。“文字转语音”按钮（打开生成面板）和音色下拉常驻；播放器有音频时才出现
+  // 四、界面：右侧边缘中上部（避开输入框和顶栏的按钮）。圆形按钮（打开文字转语音面板）常驻；播放器有音频时才出现，倍速、音量、下载收在“更多”里
   // =====================================================================
 
-  const el = (tag, css, props = {}, ...children) => {
+  // 用 adoptedStyleSheets 而不是 <style>，不受网页 CSP 限制；选择器都带 #claude-tts，盖过网页自己的样式
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync(`
+    #claude-tts { --bg:#fff; --fg:#1f1e1d; --dim:#6b6a65; --line:rgba(31,30,29,.14); --hover:rgba(31,30,29,.07); --err:#b3261e; --accent:#d97757;
+      position:fixed; right:12px; top:25%; z-index:2147483647; display:flex; flex-direction:column; align-items:flex-end; gap:8px;
+      pointer-events:none; color:var(--fg); font:13px/1.45 system-ui,sans-serif; text-align:left; }
+    #claude-tts.dark { --bg:#30302e; --fg:#faf9f5; --dim:#b8b5a9; --line:rgba(250,249,245,.16); --hover:rgba(250,249,245,.1); --err:#f4a79d; }
+    #claude-tts > .toggle, #claude-tts > .card { pointer-events:auto; }
+    #claude-tts button, #claude-tts a, #claude-tts input, #claude-tts textarea { all:unset; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+    #claude-tts button, #claude-tts a { flex:none; display:inline-flex; align-items:center; justify-content:center; min-width:32px; height:32px; border-radius:8px; color:var(--dim); cursor:pointer; user-select:none; }
+    #claude-tts :is(button, a):hover, #claude-tts button[aria-expanded=true] { background:var(--hover); color:var(--fg); }
+    #claude-tts :is(button, a, input):focus-visible { outline:2px solid var(--fg); outline-offset:1px; }
+    #claude-tts svg { display:block; flex:none; width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; }
+    #claude-tts .card { box-sizing:border-box; width:264px; max-width:calc(100vw - 24px); padding:8px; border:1px solid var(--line); border-radius:12px; background:var(--bg); box-shadow:0 2px 12px rgba(0,0,0,.08); }
+    #claude-tts .card:has(textarea:focus-visible) { border-color:var(--dim); }
+    #claude-tts .row { display:flex; align-items:center; gap:4px; }
+    #claude-tts .grow { flex:1; min-width:0; }
+    #claude-tts .toggle { border:1px solid var(--line); border-radius:50%; background:var(--bg); }
+    #claude-tts .toggle:hover, #claude-tts .toggle[aria-expanded=true] { background:linear-gradient(var(--hover),var(--hover)) var(--bg); }
+    #claude-tts .dots svg { stroke-width:3; }
+    #claude-tts .play { color:var(--fg); }
+    #claude-tts .play svg { fill:currentColor; }
+    #claude-tts .time { font-size:12px; color:var(--dim); font-variant-numeric:tabular-nums; white-space:nowrap; }
+    #claude-tts .rate { min-width:44px; color:var(--fg); font-size:12px; font-variant-numeric:tabular-nums; }
+    #claude-tts .more { margin-top:4px; padding-top:4px; border-top:1px solid var(--line); }
+    #claude-tts .volume { color:var(--dim); padding-left:7px; gap:8px; }
+    #claude-tts input { display:block; width:100%; height:24px; cursor:pointer; border-radius:6px; --x:calc(6px + (100% - 12px) * var(--p, 0));
+      background:linear-gradient(var(--accent),var(--accent)) 0 50%/var(--x) 3px no-repeat, linear-gradient(var(--line),var(--line)) 0 50%/100% 3px no-repeat; }
+    #claude-tts input::-webkit-slider-thumb { -webkit-appearance:none; width:12px; height:12px; border-radius:50%; background:var(--accent); }
+    #claude-tts input::-moz-range-thumb { width:12px; height:12px; border:0; border-radius:50%; background:var(--accent); }
+    #claude-tts textarea { display:block; width:100%; height:112px; min-height:64px; max-height:40vh; padding:4px 6px; overflow:auto; resize:vertical; white-space:pre-wrap; overflow-wrap:break-word; font-size:14px; line-height:1.5; cursor:text; }
+    #claude-tts textarea::placeholder { color:var(--dim); opacity:1; }
+    #claude-tts .foot { margin-top:8px; align-items:flex-end; gap:8px; }
+    #claude-tts .status { padding:0 0 6px 6px; font-size:12px; color:var(--dim); overflow-wrap:anywhere; }
+    #claude-tts .status.err { color:var(--err); }
+    #claude-tts .go { padding:0 12px; border:1px solid var(--fg); background:var(--fg); color:var(--bg); }
+    #claude-tts .go:hover { background:var(--fg); color:var(--bg); opacity:.88; }
+    #claude-tts .go.stop { border-color:var(--line); background:none; color:var(--fg); }
+    #claude-tts [hidden] { display:none; }
+    @media (pointer:coarse) { #claude-tts button, #claude-tts a { min-width:40px; height:40px; } #claude-tts input { height:32px; } #claude-tts textarea { font-size:16px; } }
+    @media (max-height:600px) { #claude-tts { top:64px; } #claude-tts textarea { height:64px; } }
+    @media (prefers-reduced-motion:no-preference) { #claude-tts :is(button, a) { transition:background-color .12s, color .12s; } }
+  `);
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+
+  const el = (tag, className, props = {}, ...children) => {
     const node = Object.assign(document.createElement(tag), props);
-    node.style.cssText = css;
+    node.className = className;
     node.append(...children);
     return node;
   };
   const time = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
-  // ---- 播放器 ----
-  const iconCss = 'all:unset;cursor:pointer;text-align:center;min-width:22px;height:22px;line-height:22px;border-radius:6px;';
-  const rangeCss = 'min-width:0;margin:0;height:14px;accent-color:#d97757;cursor:pointer;';
-  const iconButton = (text, title, onclick, css = '') => {
-    const b = el('button', iconCss + css, { type: 'button', textContent: text, title, onclick });
-    b.setAttribute('aria-label', title);
-    return b;
+  // 24×24 线性图标
+  const ICONS = {
+    voice: 'M4 10v4M8 7v10M12 4v16M16 8v8M20 11v2',
+    play: 'M8 5.5v13L18.5 12z',
+    pause: 'M8 6h1.5v12H8zM14.5 6H16v12h-1.5z',
+    more: 'M5.5 12h.01M12 12h.01M18.5 12h.01',
+    close: 'M7 7l10 10M17 7L7 17',
+    minus: 'M7 12h10',
+    plus: 'M7 12h10M12 7v10',
+    download: 'M12 5v10M8 11l4 4 4-4M6 19h12',
+    volume: 'M4 10v4h3l5 4V6l-5 4zM16 9a4.2 4.2 0 0 1 0 6',
   };
-  const playButton = iconButton('', '播放', () => (audio.paused ? play() : audio.pause()), 'font-size:14px;');
-  const timeText = el('span', 'flex:1;font-variant-numeric:tabular-nums;');
-  const download = el('a', iconCss, { textContent: '↓', title: '下载 .ogg' });
-  const closeButton = iconButton('×', '关闭播放器', () => closeTrack(), 'font-size:16px;');
-  const seek = el('input', rangeCss + 'width:100%;', { type: 'range', min: 0, step: 'any', title: '进度' });
+  const SVG = 'http://www.w3.org/2000/svg';
+  const icon = (name) => {
+    const svg = document.createElementNS(SVG, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.append(document.createElementNS(SVG, 'path'));
+    svg.firstChild.setAttribute('d', ICONS[name]);
+    return svg;
+  };
+  const label = (node, text) => {
+    node.title = text;
+    node.setAttribute('aria-label', text);
+    return node;
+  };
+  const button = (content, title, onclick, className = '') => label(el('button', className, { type: 'button', onclick }, content), title);
+  // 点按钮展开或收起 target
+  const disclose = (btn, target, open) => {
+    target.hidden = !open;
+    btn.setAttribute('aria-expanded', String(open));
+  };
+  const fill = (input) => input.style.setProperty('--p', Number(input.value) / (Number(input.max) || 1)); // 滑块左侧的填充
+
+  // ---- 播放器 ----
+  const playButton = button(icon('play'), '播放', () => (audio.paused ? play() : audio.pause()), 'play');
+  const timeText = el('span', 'time grow');
+  const download = label(el('a', '', {}, icon('download')), '下载 .ogg');
+  const seek = label(el('input', '', { type: 'range', min: 0, step: 'any' }), '进度');
   seek.oninput = () => { audio.currentTime = Number(seek.value); };
-  const rateButton = iconButton('', '点击恢复 1×', () => setRate(1), 'min-width:36px;');
-  const volumeInput = el('input', rangeCss + 'flex:1;', { type: 'range', min: 0, max: 100, title: '音量' });
+  const rateButton = button('', '点击恢复 1×', () => setRate(1), 'rate');
+  const volumeInput = label(el('input', 'grow', { type: 'range', min: 0, max: 100 }), '音量');
   volumeInput.value = volume;
+  fill(volumeInput);
   volumeInput.oninput = () => {
     volume = Number(volumeInput.value);
     localStorage.setItem(VOLUME_KEY, String(volume));
     applyVolume();
+    fill(volumeInput);
   };
-  const rowCss = 'display:flex;align-items:center;gap:4px;';
-  const player = el('div',
-    'display:none;flex-direction:column;gap:6px;box-sizing:border-box;width:188px;padding:8px 10px;border-radius:12px;' +
-    'background:rgba(30,30,30,.94);color:#fff;font:12px/1 system-ui,sans-serif;user-select:none;box-shadow:0 4px 16px rgba(0,0,0,.25);', {},
-    el('div', rowCss, {}, playButton, timeText, download, closeButton),
-    seek,
-    el('div', rowCss, {},
-      iconButton('−', '减速', () => setRate(rate - STEP)), rateButton, iconButton('+', '加速', () => setRate(rate + STEP)),
-      volumeInput));
+  const more = el('div', 'more', {},
+    el('div', 'row', {},
+      button(icon('minus'), '减速', () => setRate(rate - STEP)), rateButton, button(icon('plus'), '加速', () => setRate(rate + STEP)),
+      el('span', 'grow'), download),
+    el('div', 'row volume', {}, icon('volume'), volumeInput));
+  const moreButton = button(icon('more'), '更多：倍速、音量、下载', () => disclose(moreButton, more, more.hidden), 'dots');
+  disclose(moreButton, more, false);
+  const player = el('div', 'card', { hidden: true },
+    el('div', 'row', {}, playButton, timeText, moreButton, button(icon('close'), '关闭播放器', () => closeTrack())),
+    seek, more);
 
   function setRate(r) {
     rate = clampRate(r);
@@ -765,15 +847,16 @@
   }
 
   function render() {
-    player.style.display = track ? 'flex' : 'none';
+    player.hidden = !track;
     if (!track) return;
     const total = Number.isFinite(audio.duration) ? audio.duration : 0;
-    playButton.textContent = audio.paused ? '►' : '❚❚';
-    playButton.title = audio.paused ? '播放' : '暂停';
-    playButton.setAttribute('aria-label', playButton.title);
+    playButton.querySelector('path').setAttribute('d', audio.paused ? ICONS.play : ICONS.pause);
+    label(playButton, audio.paused ? '播放' : '暂停');
     timeText.textContent = `${time(audio.currentTime)} / ${time(total)}${track.done ? '' : '…'}`;
     seek.max = total;
     seek.value = audio.currentTime;
+    seek.setAttribute('aria-valuetext', timeText.textContent);
+    fill(seek);
     rateButton.textContent = `${rate}×`;
     download.style.visibility = track.url ? 'visible' : 'hidden';
     if (track.url && download.href !== track.url) {
@@ -783,14 +866,16 @@
   }
 
   // ---- 文字转语音面板 ----
-  const fieldCss = 'padding:5px 8px;border:1px solid #ccc;border-radius:8px;background:#fff;color:#222;font:inherit;';
-  const textArea = el('textarea', fieldCss + 'width:100%;box-sizing:border-box;resize:vertical;', { rows: 6, placeholder: '输入要朗读的文字…' });
-  const goButton = el('button', fieldCss + 'cursor:pointer;', { type: 'button', textContent: '生成语音' });
-  const status = el('div', 'min-height:1.4em;font-size:12px;color:#666;');
-  const panel = el('div',
-    'display:none;flex-direction:column;gap:8px;box-sizing:border-box;width:340px;padding:12px;border:1px solid #ddd;border-radius:12px;' +
-    'background:#fff;color:#222;font:14px/1.4 system-ui,sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.18);', {},
-    textArea, goButton, status);
+  const textArea = el('textarea', '', { placeholder: '输入要朗读的文字…' });
+  textArea.setAttribute('aria-label', '要朗读的文字');
+  const goButton = el('button', 'go', { type: 'button', textContent: '生成语音' });
+  const status = el('div', 'status grow');
+  const setStatus = (s) => {
+    status.setAttribute('aria-live', s.startsWith('生成中') ? 'off' : 'polite'); // 秒数一直在变，不逐次播报
+    status.classList.toggle('err', /^(失败|只生成)/.test(s) && !s.endsWith('已停止')); // 自己停的不算出错
+    status.textContent = s;
+  };
+  const panel = el('div', 'card', {}, textArea, el('div', 'row foot', {}, status, goButton));
 
   let generating = null; // 正在生成时的 AbortController，此时按钮变成“停止生成”
   goButton.onclick = async () => {
@@ -800,58 +885,58 @@
     }
     const text = textArea.value.trim();
     if (!text) {
-      status.textContent = '请先输入文字';
+      setStatus('请先输入文字');
+      textArea.focus();
       return;
     }
     const controller = (generating = new AbortController());
     goButton.textContent = '停止生成';
+    goButton.classList.add('stop');
     try {
-      await speak(text, voiceSelect.value, controller.signal, () => controller.abort(), (s) => { status.textContent = s; });
+      await speak(text, controller.signal, () => controller.abort(), setStatus);
     } catch (e) {
-      status.textContent = `失败：${e.message}`;
+      setStatus(`失败：${e.message}`);
     } finally {
       generating = null;
       goButton.textContent = '生成语音';
+      goButton.classList.remove('stop');
     }
   };
 
-  const toggle = el('button',
-    'all:unset;cursor:pointer;padding:6px 10px;border-radius:999px;background:rgba(30,30,30,.88);color:#fff;font:12px/1 system-ui,sans-serif;opacity:.5;',
-    { type: 'button', textContent: '文字转语音' });
-  toggle.onclick = () => {
-    const open = panel.style.display === 'none';
-    panel.style.display = open ? 'flex' : 'none';
-    toggle.style.opacity = open ? '1' : '.5';
-    if (open) textArea.focus();
-  };
+  const toggle = button(icon('voice'), '文字转语音', () => {
+    disclose(toggle, panel, panel.hidden);
+    if (!panel.hidden) textArea.focus();
+  }, 'toggle');
+  disclose(toggle, panel, false);
 
-  // ---- 音色下拉：自带朗读和文字转语音共用，下一次朗读时生效 ----
-  const defaultOption = new Option('', '');
-  function showDefaultVoice() {
-    const { voice } = pageVoice();
-    defaultOption.text = `默认：${voice === 'zh-CN-rouhe' ? '男声（zh-CN-rouhe）' : voice}`;
-  }
-  showDefaultVoice();
-  window.addEventListener('storage', showDefaultVoice); // 别的标签页更新了记录
-  const voiceSelect = el('select',
-    'margin:0;border:0 solid transparent;border-right-width:8px;cursor:pointer;padding:4px 4px 4px 6px;border-radius:999px;background:rgba(30,30,30,.88);color:#fff;font:12px/1 system-ui,sans-serif;opacity:.5;',
-    { title: '音色（自带朗读和文字转语音都用它）' }, defaultOption, new Option('Airy：女声', 'Airy'));
-  voiceSelect.value = localStorage.getItem(VOICE_KEY) || '';
-  if (voiceSelect.selectedIndex < 0) voiceSelect.value = ''; // 以前存的音色已经删掉了
-  voiceSelect.onchange = () => {
-    localStorage.setItem(VOICE_KEY, voiceSelect.value);
-    voiceSelect.blur(); // 否则选完接着打字会误改音色
-  };
-
-  const root = el('div',
-    'position:fixed;right:12px;top:25%;z-index:2147483647;display:flex;flex-direction:column;align-items:flex-end;gap:8px;pointer-events:none;', {},
-    toggle, voiceSelect, panel, player);
-  for (const node of [panel, player, toggle, voiceSelect]) node.style.pointerEvents = 'auto';
+  const root = el('div', '', { id: 'claude-tts' }, toggle, panel, player);
   root.addEventListener('keydown', (e) => e.stopPropagation()); // 在面板里打字时不触发网页快捷键
+
+  // 跟随网页的浅色/深色：直接看网页背景的亮度，不依赖它用什么标记；背景透明时看正文是不是浅色字
+  const pixel = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+  const brightness = (color) => { // 0–255，透明时为 null
+    pixel.clearRect(0, 0, 1, 1);
+    pixel.fillStyle = color;
+    pixel.fillRect(0, 0, 1, 1);
+    const [r, g, b, a] = pixel.getImageData(0, 0, 1, 1).data;
+    return a > 127 ? r * 0.3 + g * 0.6 + b * 0.1 : null;
+  };
+  function syncTheme() {
+    const body = getComputedStyle(document.body);
+    const back = brightness(body.backgroundColor) ?? brightness(getComputedStyle(document.documentElement).backgroundColor);
+    root.classList.toggle('dark', back === null ? brightness(body.color) > 127 : back < 128);
+  }
+  const themeChanged = () => setTimeout(syncTheme, 300); // 等网页的变色过渡结束
 
   applyVolume();
   // 挂在 <html> 下而不是 <body> 里，避免被 React 重渲染清掉
-  const mount = () => document.documentElement.append(root);
+  const mount = () => {
+    document.documentElement.append(root);
+    syncTheme();
+    for (const node of [document.documentElement, document.body]) new MutationObserver(themeChanged).observe(node, { attributes: true });
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', themeChanged);
+    window.addEventListener('load', syncTheme);
+  };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);
   else mount();
 })();
