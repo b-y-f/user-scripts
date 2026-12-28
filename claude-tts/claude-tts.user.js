@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Claude 朗读增强
 // @namespace    local.claude-toolkit
-// @version      2.6
-// @description  claude.ai 朗读增强：① 迷你播放器，接管自带朗读和自己生成的语音（播放/暂停、进度、倍速、音量、下载，与网页按钮双向同步）② 文字转语音（边收边播）③ 自带朗读读表格时，每个值前先报栏名
+// @version      2.8
+// @description  claude.ai 朗读增强（只在 /chat/ 和 /code 页面生效）：① 迷你播放器，接管自带朗读和自己生成的语音（播放/暂停、进度、倍速、音量、下载，与网页按钮双向同步）② 文字转语音（边收边播）③ 自带朗读读表格时，每个值前先报栏名
 // @match        https://claude.ai/*
 // @run-at       document-start
 // @grant        none
@@ -156,9 +156,20 @@
     },
   });
 
+  // 只在 /chat/… 和 /code、/code/… 生效，但 @match 必须是全站：从首页发消息会站内跳到 /chat/，不刷新页面，只匹配这些网址的话脚本不会加载
+  const onActivePage = () => /^\/(chat\/|code(\/|$))/.test(location.pathname);
+
   function watchSocket(ws) {
     const url = new URL(ws.url);
     if (!url.pathname.endsWith('/text_to_speech/text_stream')) return;
+    if (!onActivePage()) {
+      if (latest?.ctx) { // 网页可能复用同一个 AudioContext，还给它
+        owners.delete(latest.ctx);
+        delete latest.ctx.currentTime;
+      }
+      latest = null; // 否则网页自己的声音可能被当成上一次朗读的，变成没声音
+      return;
+    }
     if (!url.searchParams.get('output_format')?.startsWith('opus_48000') || !canStream()) return;
 
     const click = lastClick && performance.now() - lastClick.at < 1000 ? lastClick : null;
@@ -335,7 +346,7 @@
 
   AudioBufferSourceNode.prototype.start = function (when = 0, offset = 0, duration = Infinity) {
     const ctx = this.context;
-    if (latest?.heard && !latest.ctx && ctx !== actx) claim(ctx, latest);
+    if (latest?.heard && !latest.ctx && ctx !== actx && onActivePage()) claim(ctx, latest);
     const n = owners.get(ctx);
     if (!n || !this.buffer) return origStart.apply(this, arguments);
     const last = n.chunks[n.chunks.length - 1];
@@ -722,7 +733,7 @@
   }
 
   // =====================================================================
-  // 四、界面：右侧边缘中上部（避开输入框和顶栏的按钮）。圆形按钮（打开文字转语音面板）常驻；播放器有音频时才出现，倍速、音量、下载收在“更多”里
+  // 四、界面：右侧边缘中上部（避开输入框和顶栏的按钮）。圆形按钮（打开文字转语音面板）常驻；播放器有音频时才出现，倍速、音量收在“更多”里
   // =====================================================================
 
   // 用 adoptedStyleSheets 而不是 <style>，不受网页 CSP 限制；选择器都带 #claude-tts，盖过网页自己的样式
@@ -744,6 +755,7 @@
     #claude-tts .grow { flex:1; min-width:0; }
     #claude-tts .toggle { border:1px solid var(--line); border-radius:50%; background:var(--bg); }
     #claude-tts .toggle:hover, #claude-tts .toggle[aria-expanded=true] { background:linear-gradient(var(--hover),var(--hover)) var(--bg); }
+    #claude-tts a[aria-disabled=true] { background:none; color:var(--dim); opacity:.4; cursor:default; }
     #claude-tts .dots svg { stroke-width:3; }
     #claude-tts .play { color:var(--fg); }
     #claude-tts .play svg { fill:currentColor; }
@@ -763,8 +775,8 @@
     #claude-tts .go { padding:0 12px; border:1px solid var(--fg); background:var(--fg); color:var(--bg); }
     #claude-tts .go:hover { background:var(--fg); color:var(--bg); opacity:.88; }
     #claude-tts .go.stop { border-color:var(--line); background:none; color:var(--fg); }
-    #claude-tts [hidden] { display:none; }
-    @media (pointer:coarse) { #claude-tts button, #claude-tts a { min-width:40px; height:40px; } #claude-tts input { height:32px; } #claude-tts textarea { font-size:16px; } }
+    #claude-tts[hidden], #claude-tts [hidden] { display:none; }
+    @media (pointer:coarse) { #claude-tts .card { width:296px; } #claude-tts button, #claude-tts a { min-width:40px; height:40px; } #claude-tts input { height:32px; } #claude-tts textarea { font-size:16px; } }
     @media (max-height:600px) { #claude-tts { top:64px; } #claude-tts textarea { height:64px; } }
     @media (prefers-reduced-motion:no-preference) { #claude-tts :is(button, a) { transition:background-color .12s, color .12s; } }
   `);
@@ -815,7 +827,8 @@
   // ---- 播放器 ----
   const playButton = button(icon('play'), '播放', () => (audio.paused ? play() : audio.pause()), 'play');
   const timeText = el('span', 'time grow');
-  const download = label(el('a', '', {}, icon('download')), '下载 .ogg');
+  const download = el('a', '', {}, icon('download'));
+  download.setAttribute('role', 'link'); // 没有 href 时也让读屏软件认得它
   const seek = label(el('input', '', { type: 'range', min: 0, step: 'any' }), '进度');
   seek.oninput = () => { audio.currentTime = Number(seek.value); };
   const rateButton = button('', '点击恢复 1×', () => setRate(1), 'rate');
@@ -830,13 +843,12 @@
   };
   const more = el('div', 'more', {},
     el('div', 'row', {},
-      button(icon('minus'), '减速', () => setRate(rate - STEP)), rateButton, button(icon('plus'), '加速', () => setRate(rate + STEP)),
-      el('span', 'grow'), download),
+      button(icon('minus'), '减速', () => setRate(rate - STEP)), rateButton, button(icon('plus'), '加速', () => setRate(rate + STEP))),
     el('div', 'row volume', {}, icon('volume'), volumeInput));
-  const moreButton = button(icon('more'), '更多：倍速、音量、下载', () => disclose(moreButton, more, more.hidden), 'dots');
+  const moreButton = button(icon('more'), '更多：倍速、音量', () => disclose(moreButton, more, more.hidden), 'dots');
   disclose(moreButton, more, false);
   const player = el('div', 'card', { hidden: true },
-    el('div', 'row', {}, playButton, timeText, moreButton, button(icon('close'), '关闭播放器', () => closeTrack())),
+    el('div', 'row', {}, playButton, timeText, download, moreButton, button(icon('close'), '关闭播放器', () => closeTrack())),
     seek, more);
 
   function setRate(r) {
@@ -858,8 +870,13 @@
     seek.setAttribute('aria-valuetext', timeText.textContent);
     fill(seek);
     rateButton.textContent = `${rate}×`;
-    download.style.visibility = track.url ? 'visible' : 'hidden';
-    if (track.url && download.href !== track.url) {
+    // 收完才能下载；之前没有 href，点击和键盘都不会触发
+    label(download, track.url ? '下载 .ogg' : '缓冲完成后可下载');
+    download.setAttribute('aria-disabled', String(!track.url));
+    if (!track.url) {
+      download.removeAttribute('href');
+      download.removeAttribute('download');
+    } else if (download.href !== track.url) {
       download.href = track.url;
       download.download = `claude-tts-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.ogg`;
     }
@@ -928,9 +945,16 @@
   }
   const themeChanged = () => setTimeout(syncTheme, 300); // 等网页的变色过渡结束
 
+  // 离开生效的页面：藏起界面并停掉播放；回来再显示。事件触发时 location 已经更新
+  window.navigation?.addEventListener('currententrychange', () => {
+    root.hidden = !onActivePage();
+    if (root.hidden) closeTrack(true);
+  });
+
   applyVolume();
   // 挂在 <html> 下而不是 <body> 里，避免被 React 重渲染清掉
   const mount = () => {
+    root.hidden = !onActivePage(); // 脚本启动前网页可能已经跳走
     document.documentElement.append(root);
     syncTheme();
     for (const node of [document.documentElement, document.body]) new MutationObserver(themeChanged).observe(node, { attributes: true });
