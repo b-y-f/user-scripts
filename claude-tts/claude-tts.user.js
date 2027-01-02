@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Claude 朗读增强
 // @namespace    local.claude-toolkit
-// @version      2.8
-// @description  claude.ai 朗读增强（只在 /chat/ 和 /code 页面生效）：① 迷你播放器，接管自带朗读和自己生成的语音（播放/暂停、进度、倍速、音量、下载，与网页按钮双向同步）② 文字转语音（边收边播）③ 自带朗读读表格时，每个值前先报栏名
+// @version      2.12
+// @description  claude.ai 朗读增强（只在 /chat/ 和 /code 页面生效）：① 迷你播放器，接管自带朗读和自己生成的语音（播放/暂停、进度、倍速、音量、下载，与网页按钮双向同步）② 文字转语音（边收边播）③ 自带朗读遇到表格时跳过，只说“请参见表格”
 // @match        https://claude.ai/*
 // @run-at       document-start
 // @grant        none
@@ -98,10 +98,13 @@
       }
       t.stream?.end();
       t.url = URL.createObjectURL(muxOggOpus(t.packets));
-      // 浏览器不支持边收边播（或出错）时，退回到收完再播
+      // 浏览器不支持边收边播，或中途出错（比如音频太长，缓冲区满了）时，换成完整的文件，接着原来的位置播
       if (!t.stream || t.stream.failed || audio.error) {
+        const pos = audio.currentTime;
+        const paused = t.stream && audio.paused;
         audio.src = t.url;
-        play();
+        audio.currentTime = pos;
+        if (!paused) play();
       }
       render();
     };
@@ -124,7 +127,7 @@
 
   // =====================================================================
   // 二、接管网页自带的朗读
-  // 网页的做法：WebSocket 收 Opus 包 → 解码成小块 → 用 AudioBufferSourceNode 按 ctx.currentTime 排队播放，
+  // 网页的做法：用 fetch（以前是 WebSocket，两种都接管）收 Opus 包 → 解码成小块 → 用 AudioBufferSourceNode 按 ctx.currentTime 排队播放，
   // 暂停/继续是 ctx.suspend()/resume()。
   // 这里的做法：把同样的 Opus 包抄一份给上面的播放器；网页那边的小块不真的出声，
   // 它看到的 currentTime 和 ended 事件都由播放器的进度推算，所以网页按钮的状态和播放器一致。
@@ -156,49 +159,203 @@
     },
   });
 
+  const nativeFetch = window.fetch;
+  window.fetch = function (input, init) {
+    let stream = null;
+    try {
+      stream = watchFetch(input, init);
+    } catch (e) {
+      console.warn('[Claude 朗读增强] 接管朗读失败，按网页原样播放', e);
+    }
+    return stream || nativeFetch.apply(this, arguments);
+  };
+
   // 只在 /chat/… 和 /code、/code/… 生效，但 @match 必须是全站：从首页发消息会站内跳到 /chat/，不刷新页面，只匹配这些网址的话脚本不会加载
   const onActivePage = () => /^\/(chat\/|code(\/|$))/.test(location.pathname);
 
-  function watchSocket(ws) {
-    const url = new URL(ws.url);
-    if (!url.pathname.endsWith('/text_to_speech/text_stream')) return;
+  // 是要接管的朗读请求就准备好播放器，返回收到数据时要调用的函数，否则返回 null。
+  // endPage：让网页以为已经收完
+  function takeOver(url, endPage) {
+    if (!url.pathname.endsWith('/text_to_speech/text_stream')) return null;
     if (!onActivePage()) {
       if (latest?.ctx) { // 网页可能复用同一个 AudioContext，还给它
         owners.delete(latest.ctx);
         delete latest.ctx.currentTime;
       }
       latest = null; // 否则网页自己的声音可能被当成上一次朗读的，变成没声音
-      return;
+      return null;
     }
-    if (!url.searchParams.get('output_format')?.startsWith('opus_48000') || !canStream()) return;
+    if (!url.searchParams.get('output_format')?.startsWith('opus_48000') || !canStream()) return null;
 
     const click = lastClick && performance.now() - lastClick.at < 1000 ? lastClick : null;
     const prev = track?.native && !track.packets.length ? track.native : null; // 网页换后端重连时沿用原来的按钮
     const native = {
       btn: click?.btn || prev?.btn, idleLabel: click ? click.idleLabel : prev?.idleLabel, noClick: false,
-      ws, received: false, heard: false, ctx: null, paused: false, over: false, overAt: 0, clock: 0, maxPos: 0, chunks: [], nextEnd: 0,
+      endPage, received: false, heard: false, ctx: null, paused: false, over: false, overAt: 0, clock: 0, maxPos: 0, chunks: [], nextEnd: 0,
     };
     const t = startTrack({ native });
     latest = native;
-    rewriteTables(ws, native.btn);
     const end = () => {
       native.received = true;
       t.end();
     };
-    ws.addEventListener('message', ({ data }) => {
-      if (data instanceof ArrayBuffer) {
+    let closed = false;
+    return {
+      audio: (packet) => {
         native.heard = true;
-        t.push(new Uint8Array(data.slice(0)));
-      } else if (typeof data === 'string' && data.includes('"SpeechComplete"')) end();
-    });
-    // 4421：网页会换后端重连，先留着播放器等新连接接手
-    ws.addEventListener('close', ({ code }) => (code === 4421 ? setTimeout(end, 3000) : end()));
+        t.push(packet);
+      },
+      text: (data) => {
+        if (data.includes('"SpeechComplete"')) end();
+      },
+      // 4421：网页会换后端重连，先留着播放器等新连接接手
+      close: (code) => {
+        if (closed) return;
+        closed = true;
+        if (code === 4421) setTimeout(end, 3000);
+        else end();
+      },
+    };
   }
 
-  // 临时修复：网页读表格时只是把 | 换成空格，一行行直接念。手机端已经会报栏名，等网页端也更新后，
-  // 删掉 rewriteTables、speakTables 和 watchSocket 里的那行调用即可。
-  // 先攒着网页要发的文字，等它发 close_stream 时一起改写再发（表格可能跨好几段）
-  function rewriteTables(ws, btn) {
+  function watchSocket(ws) {
+    const tap = takeOver(new URL(ws.url), () => {
+      ws.dispatchEvent(new MessageEvent('message', { data: SPEECH_COMPLETE }));
+      ws.close();
+    });
+    if (!tap) return;
+    rewriteTables(ws);
+    ws.addEventListener('message', ({ data }) => {
+      if (data instanceof ArrayBuffer) tap.audio(new Uint8Array(data.slice(0)));
+      else if (typeof data === 'string') tap.text(data);
+    });
+    ws.addEventListener('close', ({ code }) => tap.close(code));
+  }
+
+  const SPEECH_COMPLETE = '{"type":"SpeechComplete"}';
+
+  // fetch 版：请求和响应的内容都是一串 WebSocket 帧，发送的文字一次性放在请求里
+  function watchFetch(input, init) {
+    if (typeof input !== 'string' && !(input instanceof URL)) return null;
+    let endPage = () => {};
+    const tap = takeOver(new URL(input, location.href), () => endPage());
+    if (!tap) return null;
+    return (async () => {
+      let res;
+      try {
+        res = await nativeFetch.call(window, input, { ...init, body: rewriteBody(init?.body) });
+      } catch (e) {
+        tap.close();
+        throw e;
+      }
+      if (!res.ok || !res.body) {
+        tap.close(4421); // 网页可能会重试
+        return res;
+      }
+      const reader = res.body.getReader();
+      let over = false;
+      const body = new ReadableStream({
+        start(page) {
+          endPage = () => {
+            if (over) return;
+            over = true;
+            page.enqueue(encodeFrame(SPEECH_COMPLETE));
+            page.close();
+            reader.cancel().catch(() => {});
+          };
+          (async () => {
+            let rest = new Uint8Array(0);
+            try {
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (over || done) break;
+                const buf = new Uint8Array(rest.length + value.length);
+                buf.set(rest);
+                buf.set(value, rest.length);
+                const { frames, used } = decodeFrames(buf);
+                for (const { op, data } of frames) {
+                  if (op === 2) tap.audio(data);
+                  else if (op === 1) tap.text(new TextDecoder().decode(data));
+                  else if (op === 8) tap.close(data[0] * 256 + data[1]);
+                }
+                rest = buf.slice(used);
+                if (used) page.enqueue(buf.slice(0, used)); // 只转交完整的帧，这样随时可以插入结束帧
+              }
+              tap.close();
+              if (!over) page.close();
+            } catch (e) {
+              tap.close();
+              if (!over) page.error(e);
+            }
+            over = true;
+          })();
+        },
+        cancel(reason) {
+          over = true;
+          tap.close();
+          return reader.cancel(reason);
+        },
+      });
+      return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+    })();
+  }
+
+  // WebSocket 帧：类型 1 字节，长度 1、3 或 9 字节，掩码 4 字节（只有发送的帧有），内容。末尾不完整的帧不算在 used 里
+  function decodeFrames(buf) {
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.length);
+    const frames = [];
+    let used = 0;
+    while (used + 2 <= buf.length) {
+      const masked = buf[used + 1] & 128;
+      let len = buf[used + 1] & 127;
+      let p = used + 2 + (len === 126 ? 2 : len === 127 ? 8 : 0);
+      if (p > buf.length) break;
+      if (len === 126) len = view.getUint16(used + 2);
+      else if (len === 127) len = Number(view.getBigUint64(used + 2));
+      const mask = masked ? buf.slice(p, p + 4) : null;
+      if (masked) p += 4;
+      if (p + len > buf.length) break;
+      const data = buf.slice(p, p + len);
+      if (mask) data.forEach((b, i) => { data[i] = b ^ mask[i % 4]; });
+      frames.push({ op: buf[used] & 15, data });
+      used = p + len;
+    }
+    return { frames, used };
+  }
+
+  // 文本帧，内容不超过 65535 字节；masked：发给服务器的帧要带掩码（全 0 即内容不变）
+  function encodeFrame(text, masked = false) {
+    const data = new TextEncoder().encode(text);
+    const flag = masked ? 128 : 0;
+    const size = data.length < 126 ? [flag | data.length] : [flag | 126, data.length >> 8, data.length & 255];
+    return new Uint8Array([0x81, ...size, ...(masked ? [0, 0, 0, 0] : []), ...data]);
+  }
+
+  // 网页读表格时只是把 | 换成空格，一行行直接念，听不懂，所以跳过
+  function rewriteChunks(chunks) {
+    try {
+      const text = chunks.map((c) => JSON.parse(c).text).join('');
+      const spoken = skipTables(text);
+      if (spoken !== text) return splitText(spoken).map((t) => JSON.stringify({ type: 'text_chunk', text: t }));
+    } catch (e) {
+      console.warn('[Claude 朗读增强] 改写表格失败，按网页原样朗读', e);
+    }
+    return chunks;
+  }
+
+  // fetch 版：改写请求里的文字帧
+  function rewriteBody(body) {
+    if (!(body instanceof Uint8Array)) return body;
+    const messages = decodeFrames(body).frames.map(({ data }) => new TextDecoder().decode(data));
+    const isText = (m) => m.startsWith('{"type":"text_chunk"');
+    const chunks = messages.filter(isText);
+    const out = rewriteChunks(chunks);
+    if (out === chunks) return body;
+    return new Blob([...out, ...messages.filter((m) => !isText(m))].map((m) => encodeFrame(m, true)));
+  }
+
+  // WebSocket 版：先攒着网页要发的文字，等它发 close_stream 时一起改写再发（表格可能跨好几段）
+  function rewriteTables(ws) {
     const chunks = [];
     const send = (data) => NativeWebSocket.prototype.send.call(ws, data);
     ws.send = (data) => {
@@ -207,34 +364,15 @@
         return;
       }
       if (typeof data === 'string' && data.startsWith('{"type":"close_stream"')) {
-        let out = chunks.splice(0);
-        try {
-          const text = out.map((c) => JSON.parse(c).text).join('');
-          const spoken = speakTables(text, btn);
-          if (spoken !== text) out = splitText(spoken).map((t) => JSON.stringify({ type: 'text_chunk', text: t }));
-        } catch (e) {
-          console.warn('[Claude 朗读增强] 改写表格失败，按网页原样朗读', e);
-        }
-        out.forEach(send);
+        rewriteChunks(chunks.splice(0)).forEach(send);
       }
       send(data);
     };
   }
 
-  // 网页发出的表格：表头一行、空行、每行数据一行，行首和行尾各两个空格。
-  // 单元格内容从页面上的 <table> 取，改成“栏名: 值, 栏名: 值.”；和页面上的表格对不上时原样返回
-  function speakTables(text, btn) {
-    const block = /^.* {2}\n\n(?: {2}.*(?:\n|$))+/gm;
-    let box = btn;
-    while (box && !box.querySelector('table')) box = box.parentElement;
-    const tables = box ? [...box.querySelectorAll('table')] : [];
-    if (!tables.length || text.match(block)?.length !== tables.length) return text;
-    return text.replace(block, () => {
-      const [head, ...rows] = [...tables.shift().rows].map((r) => [...r.cells].map((c) => c.textContent.trim()));
-      return rows.map((cells) => cells
-        .map((c, i) => c && (head[i] ? head[i] + ': ' : '') + c.replace(/[。.，,；;]+$/, ''))
-        .filter(Boolean).join(', ') + '.\n').join('');
-    });
+  // 网页发出的表格：表头一行、空行、每行数据一行，行首和行尾各两个空格（全文末尾的可能被去掉）。整张换成一句话
+  function skipTables(text) {
+    return text.replace(/^.* {2}\n\n(?: {2}.*(?: {2}\n|(?![^])))+/gm, '请参见表格。\n');
   }
 
   function claim(ctx, native) {
@@ -285,8 +423,7 @@
   // 还在下载就告诉网页已经收完，不然它要等全部下载完按钮才复位
   function endDownload(n) {
     if (n.received) return;
-    n.ws.dispatchEvent(new MessageEvent('message', { data: '{"type":"SpeechComplete"}' }));
-    n.ws.close();
+    n.endPage();
   }
 
   function learnLabel(n) {
