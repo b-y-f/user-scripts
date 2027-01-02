@@ -115,8 +115,8 @@ return o || this._isNonCountedStudy(i) ||
 
 实现要点：
 
-- 页面通过 `var user = {...}` 声明，再通过 `window.user = {...}` 在登录状态变化时重新赋值，所以用 `Object.defineProperty(window, "user", { get, set })` 拦截；setter 里再给 user 对象定义 `pro_plan` 的 getter/setter，保证后续 `updateUser({pro_plan: ...})` 也不会把值改回 `free`。
-- 只改 `pro_plan`，`is_pro` 保持服务端原值。
+- 页面通过 `var user = {...}` 声明，再通过 `window.user = {...}` 在登录状态变化时重新赋值，所以用 `Object.defineProperty(window, "user", { get, set })` 拦截；setter 里再给 user 对象定义 `pro_plan` 和 `is_pro` 的 getter/setter，保证后续 `updateUser({pro_plan: ...})` 也不会把值改回 `free`。
+- 同时把免费账号的 `is_pro` 报为 `true`：部分前端检查直接读 `is_pro` 而不查 plan 表，例如 watchlist 第 31 个 symbol 起的价格/涨跌/成交量列、Screener Pro 列、财务历史列和 ETF 持仓。
 
 ## 验证（headless Chromium，Playwright）
 
@@ -146,4 +146,4 @@ grep -oE 'src="https://static\.tradingview\.com/static/bundles/[^"]+\.js"' chart
 
 ## 一句话给其他模型的任务说明
 
-写一个 userscript（`@run-at document-start`），在 `window.user` 上定义一个全局 getter/setter，把 `pro_plan` 从 `free` 改为 `pro_premium_expert`；不改 `is_pro`，不发起任何网络请求，匹配 `*://*.tradingview.com/*`。
+写一个 userscript（`@run-at document-start`），在 `window.user` 上定义一个全局 getter/setter，把 `pro_plan` 从 `free` 改为 `pro_premium_expert`，并把免费账号的 `is_pro` 报为 `true`；不发起任何网络请求，匹配 `*://*.tradingview.com/*`。
